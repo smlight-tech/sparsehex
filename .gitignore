@@ -1,0 +1,46 @@
+# Copyright (c) 2026 SMLIGHT
+# SPDX-License-Identifier: Apache-2.0
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions & shared libraries
+*.so
+*.dylib
+*.pyd
+*.dll
+
+# Distribution / packaging
+build/
+dist/
+target/
+wheelhouse/
+.hypothesis/
+*.egg-info/
+*.egg
+.eggs/
+
+# Local virtual environments
+.venv/
+venv/
+env/
+.env
+uv.lock
+
+# Test & lint tooling cache
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Logs
+*.log
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

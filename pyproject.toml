@@ -1,0 +1,60 @@
+# Copyright (c) 2026 SMLIGHT
+# SPDX-License-Identifier: Apache-2.0
+
+[build-system]
+requires = ["maturin>=1.12.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "sparsehex"
+dynamic = ["version"]
+description = "Fast, sparse Intel HEX library for Python, powered by Rust with a pure-Python fallback"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "SMLIGHT" }]
+keywords = ["intelhex", "ihex", "hex", "firmware"]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Software Development :: Embedded Systems",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = [
+    "pytest>=8.0",
+    "intelhex>=2.3.0",
+    "hypothesis>=6.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/smlight-tech/sparsehex"
+Repository = "https://github.com/smlight-tech/sparsehex"
+Issues = "https://github.com/smlight-tech/sparsehex/issues"
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+python-source = "src"
+module-name = "sparsehex._accel"
+exclude = ["**/__pycache__/**"]
+
+[tool.maturin.sbom]
+rust = false
+auditwheel = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not benchmark'"
+markers = ["benchmark: throughput benchmark tests (run with -m benchmark)"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

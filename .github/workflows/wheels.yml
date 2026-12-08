@@ -1,0 +1,346 @@
+# Copyright (c) 2026 SMLIGHT
+# SPDX-License-Identifier: Apache-2.0
+
+name: Build and Test Wheels
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint and Rust Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lint
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Rust unit tests
+        run: cargo test --locked
+      - name: Rust Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Ruff and mypy checks
+        run: |
+          pip install ruff==0.16.9 mypy==2.4.1
+          ruff check .
+          ruff format --check .
+          mypy --strict --python-version 3.12 src/sparsehex scripts
+
+  build-linux-gnu:
+    name: Wheel (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            manylinux: "2_28"
+            max_glibc: "2.28"
+            use_zig: true
+          - target: aarch64-unknown-linux-gnu
+            manylinux: "2_28"
+            max_glibc: "2.28"
+            use_zig: true
+          - target: armv7-unknown-linux-gnueabihf
+            manylinux: "2_28"
+            max_glibc: "2.28"
+            use_zig: true
+          - target: riscv64gc-unknown-linux-gnu
+            manylinux: "2_35"
+            max_glibc: "2.35"
+            use_zig: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install zig for manylinux_2_28
+        if: matrix.use_zig
+        run: |
+          python -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.13.0
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      - name: Install riscv64 cross-linker
+        if: matrix.target == 'riscv64gc-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y gcc-riscv64-linux-gnu
+      - name: Remap build paths
+        run: echo "RUSTFLAGS=$(python scripts/wheel_rustflags.py)" >> "$GITHUB_ENV"
+      - uses: PyO3/maturin-action@v1
+        env:
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
+        with:
+          target: ${{ matrix.target }}
+          container: "off"
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --locked --out dist ${{ matrix.use_zig && '--zig' || '' }}
+      - name: Check wheel
+        run: python scripts/check_wheel.py --target ${{ matrix.target }} --max-glibc ${{ matrix.max_glibc }} dist/*.whl
+      - name: Set up QEMU for riscv64 smoke test
+        if: matrix.target == 'riscv64gc-unknown-linux-gnu'
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: riscv64
+      - name: Smoke test riscv64 wheel under QEMU
+        if: matrix.target == 'riscv64gc-unknown-linux-gnu'
+        run: |
+          docker run --rm --platform linux/riscv64 \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            -e HYPOTHESIS_STORAGE_DIRECTORY=/tmp/hypothesis \
+            -v "$PWD:/work" -w /work python:3.12-slim sh -eu -c '
+              pip install --no-cache-dir --no-deps --only-binary=:all: dist/sparsehex-*-cp312-abi3-manylinux_*_riscv64.whl
+              pip install --no-cache-dir --only-binary=:all: pytest intelhex hypothesis
+              python -c "import platform, sparsehex._accel, sparsehex.core as core; assert platform.machine() == \"riscv64\", platform.machine(); assert core.HAS_ACCEL and core.fast_parse_hex is not None and core.fast_format_hex is not None, \"pure-Python fallback active\"; print(platform.machine(), sparsehex._accel.__file__)"
+              pytest -W error -m "not benchmark" -o cache_dir=/tmp/pytest-cache
+            '
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build-linux-musl:
+    name: Wheel (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+          - armv7-unknown-linux-musleabihf
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: musllinux_1_2
+          args: --release --locked --out dist
+      - name: Check wheel
+        run: python scripts/check_wheel.py --target ${{ matrix.target }} dist/*.whl
+      - name: Smoke test musl x86_64 wheel in Alpine
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          docker run --rm \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            -e HYPOTHESIS_STORAGE_DIRECTORY=/tmp/hypothesis \
+            -v "$PWD:/work" -w /work python:3.12-alpine sh -eu -c \
+            "pip install --no-cache-dir dist/*.whl pytest intelhex hypothesis && pytest -W error -o cache_dir=/tmp/pytest-cache"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  test-abi3:
+    name: Test abi3 Python ${{ matrix.python }}
+    needs: build-linux-gnu
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheel-x86_64-unknown-linux-gnu
+          path: dist
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run compiled and pure-Python test suites
+        run: |
+          python -m venv "$RUNNER_TEMP/test-env"
+          "$RUNNER_TEMP/test-env/bin/pip" install dist/*.whl pytest intelhex hypothesis
+          "$RUNNER_TEMP/test-env/bin/pytest" -W error
+          "$RUNNER_TEMP/test-env/bin/pytest" --pure-python -W error
+
+  smoke-arm64:
+    name: Smoke Test Linux arm64
+    needs: [build-linux-gnu, build-linux-musl]
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheel-aarch64-unknown-linux-gnu
+          path: dist-gnu
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheel-aarch64-unknown-linux-musl
+          path: dist-musl
+      - name: Test arm64 glibc wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/arm64-env"
+          "$RUNNER_TEMP/arm64-env/bin/pip" install dist-gnu/*.whl pytest intelhex hypothesis
+          "$RUNNER_TEMP/arm64-env/bin/pytest" -W error
+      - name: Test arm64 musl wheel in Alpine
+        run: |
+          docker run --rm \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            -e HYPOTHESIS_STORAGE_DIRECTORY=/tmp/hypothesis \
+            -v "$PWD:/work" -w /work python:3.12-alpine sh -eu -c \
+            "pip install --no-cache-dir dist-musl/*.whl pytest intelhex hypothesis && pytest -W error -o cache_dir=/tmp/pytest-cache"
+
+  build-native:
+    name: Wheel (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            smoke: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            smoke: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            python_arch: x64
+            smoke: true
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            python_arch: arm64
+            smoke: true
+    steps:
+      - uses: actions/checkout@v7
+      - name: Use Git Bash instead of WSL bash on Windows
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\Git\bin'
+      - name: Rust homes outside the LocalSystem profile
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          if (-not [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem) { exit 0 }
+          if (-not $env:RUNNER_TOOL_CACHE) { throw "RUNNER_TOOL_CACHE is not set" }
+          $rust = Join-Path $env:RUNNER_TOOL_CACHE "rust"
+          Add-Content -Path $env:GITHUB_ENV -Value "CARGO_HOME=$rust\cargo"
+          Add-Content -Path $env:GITHUB_ENV -Value "RUSTUP_HOME=$rust\rustup"
+          Add-Content -Path $env:GITHUB_PATH -Value "$rust\cargo\bin"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.python_arch }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Remap build paths
+        shell: bash
+        run: echo "RUSTFLAGS=$(python scripts/wheel_rustflags.py)" >> "$GITHUB_ENV"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --locked --out dist
+      - name: Check wheel
+        shell: bash
+        run: python scripts/check_wheel.py --target ${{ matrix.target }} dist/*.whl
+      - name: Test built wheel
+        if: matrix.smoke
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/test-env"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            venv_bin="$RUNNER_TEMP/test-env/Scripts"
+          else
+            venv_bin="$RUNNER_TEMP/test-env/bin"
+          fi
+          "$venv_bin/python" -m pip install dist/*.whl pytest intelhex hypothesis
+          "$venv_bin/pytest" -W error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build-sdist:
+    name: Build SDist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sdist
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - name: Check sdist
+        run: python scripts/check_wheel.py --sdist dist/*.tar.gz
+      - name: Smoke test sdist build and install
+        run: |
+          python -m venv "$RUNNER_TEMP/sdist-env"
+          "$RUNNER_TEMP/sdist-env/bin/pip" install --no-binary sparsehex dist/*.tar.gz pytest intelhex hypothesis
+          "$RUNNER_TEMP/sdist-env/bin/python" -c "import sparsehex._accel, sparsehex.core as core; assert core.HAS_ACCEL and core.fast_parse_hex is not None and core.fast_format_hex is not None"
+          "$RUNNER_TEMP/sdist-env/bin/pytest" -W error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  pypi-publish:
+    name: Publish to PyPI
+    if: github.event_name == 'release'
+    needs:
+      - lint
+      - test-abi3
+      - build-linux-gnu
+      - build-linux-musl
+      - smoke-arm64
+      - build-native
+      - build-sdist
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/sparsehex
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Inspect distributions
+        run: |
+          ls -la dist/
+          ver="${GITHUB_REF_NAME#v}"
+          test -f "dist/sparsehex-${ver}.tar.gz"
+          wheels=$(find dist/ -maxdepth 1 -name "sparsehex-${ver}-cp312-abi3-*.whl" | wc -l)
+          echo "Found $wheels cp312-abi3 wheels for sparsehex ${ver}."
+          test "$wheels" -eq 11
+      - uses: pypa/gh-action-pypi-publish@release/v1
