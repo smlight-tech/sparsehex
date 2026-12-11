@@ -22,6 +22,9 @@ _INTERNAL_HOSTS_RE = re.compile(_INTERNAL_HOSTS, re.IGNORECASE)
 _BANNED = re.compile(f"{_LOCAL_PATHS}|{_INTERNAL_HOSTS}", re.IGNORECASE)
 _PRINTABLE = re.compile(rb"[\x20-\x7e]{6,}")
 _GLIBC_VERSION = re.compile(r"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?")
+_VERNEED_FILE = re.compile(r"File:\s+(\S+)")
+_VERNEED_NAME = re.compile(r"Name:\s+(GLIBC_\d+\.\d+(?:\.\d+)?)")
+_LIBGCC_SONAME = re.compile(r"libgcc_s(?:-[0-9a-f]+)?\.so\.1")
 _REQUIRED_SDIST_FILES = (
     "PKG-INFO",
     "Cargo.toml",
@@ -93,6 +96,28 @@ def _check_pe_machine(binary: Path, expected_machine: int, label: str) -> str | 
     return None
 
 
+def _unexpected_musl_glibc_refs(versions: str) -> list[str]:
+    """Return GLIBC_* verneed entries other than Alpine libgcc_s*.so.1's GLIBC_2.0 unwind tag.
+
+    On aarch64-unknown-linux-musl, rustc's unwind crate explicitly links Alpine's musl-native
+    libgcc_s.so.1 (vendored by auditwheel as libgcc_s-<hash>.so.1), which carries GCC's
+    historic libgcc-std.ver GLIBC_2.0 unwind version tag despite having zero glibc dependency.
+    """
+    current_file = ""
+    unexpected: list[str] = []
+    for line in versions.splitlines():
+        file_match = _VERNEED_FILE.search(line)
+        if file_match is not None:
+            current_file = file_match.group(1)
+            continue
+        name_match = _VERNEED_NAME.search(line)
+        if name_match is not None:
+            sym_ver = name_match.group(1)
+            if not (_LIBGCC_SONAME.fullmatch(current_file) and sym_ver == "GLIBC_2.0"):
+                unexpected.append(f"{current_file}:{sym_ver}" if current_file else sym_ver)
+    return sorted(set(unexpected))
+
+
 def _check_elf(
     binary: Path,
     *,
@@ -115,9 +140,14 @@ def _check_elf(
             dynamic = subprocess.check_output(["readelf", "-d", str(binary)], text=True)
             if not re.search(r"NEEDED.*\[libc\.(so|musl)", dynamic):
                 errors.append(f"{label}: musl binary does not dynamically link libc.so/libc.musl")
+            if re.search(r"NEEDED.*\[(libc\.so\.6|ld-linux)", dynamic):
+                errors.append(f"{label}: musl binary unexpectedly links glibc/ld-linux")
             versions = subprocess.check_output(["readelf", "-V", "-W", str(binary)], text=True)
-            if "GLIBC_" in versions:
-                errors.append(f"{label}: musl binary unexpectedly references GLIBC symbols")
+            glibc_refs = _unexpected_musl_glibc_refs(versions)
+            if glibc_refs:
+                errors.append(
+                    f"{label}: musl binary unexpectedly references GLIBC symbols: {glibc_refs}"
+                )
 
     if max_glibc is not None:
         versions = subprocess.check_output(["readelf", "-V", "-W", str(binary)], text=True)

@@ -4,6 +4,7 @@
 import array
 import io
 import os
+import sys
 from pathlib import Path
 
 import intelhex
@@ -186,7 +187,19 @@ def test_write_hex_file_text_and_binary_streams(tmp_path):
     legacy.write_hex_file(legacy_crlf, eolstyle="CRLF")
     text_crlf = io.StringIO()
     sparse.write_hex_file(text_crlf, eolstyle="CRLF")
-    assert text_crlf.getvalue() == expected_crlf == legacy_crlf.getvalue()
+    assert text_crlf.getvalue() == expected_crlf
+    # intelhex emits '\n' on win32 assuming text-file newline translation (even for StringIO)
+    assert legacy_crlf.getvalue() == (expected_lf if sys.platform == "win32" else expected_crlf)
+
+    legacy_path_crlf = tmp_path / "legacy_crlf.hex"
+    legacy.write_hex_file(str(legacy_path_crlf), eolstyle="CRLF")
+    sparse_path_crlf = tmp_path / "sparse_crlf.hex"
+    sparse.write_hex_file(sparse_path_crlf, eolstyle="CRLF")
+    assert (
+        sparse_path_crlf.read_bytes()
+        == expected_crlf.encode("ascii")
+        == legacy_path_crlf.read_bytes()
+    )
 
     binary_crlf = io.BytesIO()
     sparse.write_hex_file(binary_crlf, eolstyle="CRLF")
