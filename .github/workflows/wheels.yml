@@ -347,3 +347,5 @@ jobs:
           echo "Found $wheels cp312-abi3 wheels for sparsehex ${ver}."
           test "$wheels" -eq 11
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          attestations: false
